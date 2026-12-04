@@ -1,4 +1,22 @@
 services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: autoeval
+      MYSQL_USER: autoeval_user
+      MYSQL_PASSWORD: autoeval_pass
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   backend:
     build:
       context: ./backend
@@ -6,6 +24,16 @@ services:
       - "8000:8000"
     volumes:
       - ./backend:/app
+      - upload_data:/app/uploads
+    environment:
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_NAME=autoeval
+      - DB_USER=root
+      - DB_PASSWORD=root
+    depends_on:
+      mysql:
+        condition: service_healthy
     command: uvicorn server:app --host 0.0.0.0 --port 8000 --reload
 
   frontend:
@@ -15,4 +43,11 @@ services:
       - "5173:5173"
     volumes:
       - ./frontend:/app
-    command: npm run dev
+      - /app/node_modules
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    command: npm run dev -- --host 0.0.0.0
+
+volumes:
+  mysql_data:
+  upload_data:

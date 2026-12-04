@@ -33,3 +33,9 @@ yarn-error.log*
 # OS-specific
 .DS_Store
 Thumbs.db
+
+ocr_dataset/
+models/
+output/
+uploads/
+.taste-skill/

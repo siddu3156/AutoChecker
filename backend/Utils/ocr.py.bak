@@ -1,0 +1,236 @@
+import os
+from pathlib import Path
+from threading import Lock
+import cv2
+import numpy as np
+from PIL import Image
+
+try:
+    from paddleocr import PaddleOCRVL
+except ImportError:
+    PaddleOCRVL = None
+
+try:
+    import pytesseract
+    # Configure tesseract executable path on Windows if needed
+    tesseract_candidates = [
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    for c in tesseract_candidates:
+        if os.path.isfile(c):
+            pytesseract.pytesseract.tesseract_cmd = c
+            break
+except ImportError:
+    pytesseract = None
+
+try:
+    import fitz  # PyMuPDF
+except ImportError:
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        fitz = None
+
+try:
+    import docx
+except ImportError:
+    docx = None
+
+from Utils.segmentation import correct_tilt
+
+_pipeline = None
+_pipeline_lock = Lock()
+
+
+def get_ocr_pipeline():
+    """Load the PaddleOCR-VL model once if available. Falls back to CPU if GPU unavailable."""
+    global _pipeline
+
+    if _pipeline is None:
+        with _pipeline_lock:
+            if _pipeline is None:
+                if PaddleOCRVL is None:
+                    return None
+                try:
+                    _pipeline = PaddleOCRVL(
+                        pipeline_version="v1.6",
+                        device="gpu:0",
+                        engine="transformers",
+                    )
+                    print("[OCR] Loaded PaddleOCR-VL on GPU")
+                except Exception as gpu_err:
+                    print(f"[OCR] GPU unavailable ({gpu_err}), falling back to CPU")
+                    try:
+                        _pipeline = PaddleOCRVL(
+                            pipeline_version="v1.6",
+                            device="cpu",
+                            engine="transformers",
+                        )
+                        print("[OCR] Loaded PaddleOCR-VL on CPU")
+                    except Exception as cpu_err:
+                        print(f"[OCR] PaddleOCR init failed: {cpu_err}")
+                        _pipeline = None
+
+    return _pipeline
+
+
+def preprocess_image_for_ocr(image_path: str) -> np.ndarray:
+    """Preprocess image with OpenCV: tilt correction, grayscale, and adaptive contrast."""
+    img = cv2.imread(image_path)
+    if img is None:
+        pil_img = Image.open(image_path).convert("RGB")
+        img = np.array(pil_img)[:, :, ::-1]
+
+    # Correct tilt
+    corrected = correct_tilt(img)
+
+    # Convert to grayscale
+    gray = cv2.cvtColor(corrected, cv2.COLOR_BGR2GRAY)
+
+    # Contrast enhancement using CLAHE
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(gray)
+
+    return enhanced
+
+
+def ocr_from_image(image_path: str) -> str:
+    """
+    Extract text from an image using PaddleOCR-VL if available,
+    otherwise using OpenCV preprocessing + Tesseract OCR.
+    """
+    path = Path(image_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Image not found: {path}")
+    if not path.is_file():
+        raise ValueError(f"Path is not a file: {path}")
+
+    # 1. Try PaddleOCR first
+    if PaddleOCRVL is not None:
+        try:
+            pipeline = get_ocr_pipeline()
+            if pipeline:
+                results = pipeline.predict(str(path))
+                extracted_text = []
+                for result in results:
+                    if hasattr(result, "markdown") and result.markdown:
+                        extracted_text.append(str(result.markdown))
+                    elif hasattr(result, "text") and result.text:
+                        extracted_text.append(str(result.text))
+                    else:
+                        text = str(result).strip()
+                        if text:
+                            extracted_text.append(text)
+                if extracted_text:
+                    return "\n".join(extracted_text).strip()
+        except Exception as ocr_err:
+            print(f"[OCR] PaddleOCR prediction failed ({ocr_err}), falling back to Tesseract")
+
+    # 2. Fallback to OpenCV + Pytesseract
+    if pytesseract is not None:
+        try:
+            enhanced_img = preprocess_image_for_ocr(str(path))
+            text = pytesseract.image_to_string(enhanced_img)
+            return text.strip()
+        except Exception as tess_err:
+            print(f"[OCR] Tesseract OCR failed: {tess_err}")
+            # Try raw PIL image without OpenCV
+            try:
+                raw_text = pytesseract.image_to_string(Image.open(str(path)))
+                return raw_text.strip()
+            except Exception:
+                pass
+
+    return ""
+
+
+def extract_document_content(file_path: str, output_dir: str = "uploads/extracted") -> dict:
+    """
+    Extract text and embedded diagram/image paths from PDF, DOCX, or image files.
+    Returns:
+    {
+        "text": str,
+        "pages": List[str],  # text per page
+        "images": List[str], # file paths to diagrams/illustrations
+    }
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    ext = os.path.splitext(file_path)[1].lower()
+    base_name = os.path.splitext(os.path.basename(file_path))[0]
+
+    pages_text = []
+    extracted_images = []
+
+    # Case 1: PDF Document
+    if ext == ".pdf":
+        if fitz is not None:
+            doc = fitz.open(file_path)
+            for page_num in range(len(doc)):
+                page = doc[page_num]
+                page_text = page.get_text().strip()
+
+                # Render page image
+                pix = page.get_pixmap(dpi=150)
+                img_path = os.path.join(output_dir, f"{base_name}_page_{page_num + 1}.png")
+                pix.save(img_path)
+
+                # Extract embedded images / diagrams from this page
+                image_list = page.get_images(full=True)
+                for img_idx, img_info in enumerate(image_list):
+                    xref = img_info[0]
+                    base_image = doc.extract_image(xref)
+                    img_bytes = base_image["image"]
+                    img_ext = base_image["ext"]
+                    diag_path = os.path.join(output_dir, f"{base_name}_diag_p{page_num+1}_{img_idx+1}.{img_ext}")
+                    with open(diag_path, "wb") as f:
+                        f.write(img_bytes)
+                    extracted_images.append(diag_path)
+
+                # If native text is minimal (e.g. scanned handwritten answer), run OCR on rendered page
+                if len(page_text.split()) < 10:
+                    ocr_text = ocr_from_image(img_path)
+                    if ocr_text:
+                        page_text = ocr_text
+
+                pages_text.append(page_text)
+            doc.close()
+
+    # Case 2: DOC / DOCX Document
+    elif ext in (".docx", ".doc"):
+        if docx is not None and ext == ".docx":
+            doc = docx.Document(file_path)
+            doc_paragraphs = []
+            for p in doc.paragraphs:
+                if p.text.strip():
+                    doc_paragraphs.append(p.text.strip())
+            for table in doc.tables:
+                for row in table.rows:
+                    row_text = [c.text.strip() for c in row.cells if c.text.strip()]
+                    if row_text:
+                        doc_paragraphs.append(" | ".join(row_text))
+
+            # Extract embedded images in docx
+            for rel in doc.part.rels.values():
+                if "image" in rel.target_ref:
+                    img_part = rel.target_part
+                    img_filename = os.path.basename(rel.target_ref)
+                    diag_path = os.path.join(output_dir, f"{base_name}_{img_filename}")
+                    with open(diag_path, "wb") as f:
+                        f.write(img_part.blob)
+                    extracted_images.append(diag_path)
+
+            pages_text.append("\n".join(doc_paragraphs))
+
+    # Case 3: Image File (PNG, JPG, JPEG)
+    elif ext in (".png", ".jpg", ".jpeg"):
+        text = ocr_from_image(file_path)
+        pages_text.append(text)
+        extracted_images.append(file_path)
+
+    full_text = "\n\n".join(pages_text).strip()
+    return {
+        "text": full_text,
+        "pages": pages_text,
+        "images": extracted_images,
+    }
